@@ -111,12 +111,23 @@ namespace
                                  : std::optional<uint32_t>{2u};
     }
 
+    // Cost of one operation on a qubit or coupler whose calibrated error is >= 1 ("dead").
+    //
+    // This used to be DBL_MAX. Then any mapping that touched dead hardware summed to +inf, so a
+    // mapping with one dead gate and one with hundreds scored the same, and a post-layout search
+    // starting from such an incumbent could never report an improvement. A large *finite*
+    // penalty keeps scores additive: mappings are ordered by number of dead operations first and
+    // by -log fidelity second. A live operation costs at most ~7 (error 0.999), so 1e9 outweighs
+    // the live part of any realistic circuit while thousands of dead operations stay well inside
+    // double range.
+    constexpr double dead_operation_cost = 1e9;
+
     auto neg_log_fidelity(double error) -> double
     {
         if (std::isnan(error) || error <= 0.0)
             return 0.0;
         if (error >= 1.0)
-            return std::numeric_limits<double>::max();
+            return dead_operation_cost;
         return -std::log1p(-error);
     }
 

@@ -43,6 +43,65 @@ namespace
             objective.max_solution_trials = default_max_trials;
     }
 
+    // Minimum-cost search with a restarting rescue pass, used by every layout search.
+    //
+    // Pass 1 orders candidate values by immediate cost, without restarts, over the full call
+    // budget. On most instances it dives straight to the best mapping it will find.
+    //
+    // It can fail on targets with dead hardware: one bad early decision can consume the whole
+    // budget. On a routed 36-qubit dj circuit it spent all 30M calls (~272 s) without finding
+    // any mapping that avoids dead couplers, while Glasgow's default Luby restarts with biased
+    // (not cost-ordered) value ordering solved the same problem in 32 ms. Restarts are worse on
+    // clean instances, though: on IBM Nighthawk they lost to the cost-ordered dive on most
+    // dead-free placements. So pass 2, the restarting search bounded by the best mapping so
+    // far, runs only when pass 1 leaves nothing that avoids dead hardware and has not proved
+    // that no mapping exists.
+    auto solve_with_rescue(
+        const InputGraph & pattern_graph,
+        const InputGraph & target_graph,
+        const gss::HomomorphismObjective & objective,
+        std::optional<double> incumbent,
+        int64_t first_call_limit,
+        int64_t after_call_limit,
+        int64_t max_trials,
+        unsigned long long default_max_trials) -> gss::HomomorphismResult
+    {
+        const auto run_pass = [&](bool cost_ordered, std::optional<double> upper_bound) {
+            gss::HomomorphismParams params;
+            params.timeout = std::make_shared<gss::Timeout>(std::chrono::seconds{0});
+            params.n_threads = 1;
+            params.injectivity = gss::Injectivity::Injective;
+            params.induced = false;
+            gss::HomomorphismObjective pass_objective = objective;
+            if (cost_ordered) {
+                params.restarts_schedule = std::make_unique<gss::NoRestartsSchedule>();
+                pass_objective.order_values_by_cost = true;
+            }
+            else {
+                params.restarts_schedule = std::make_unique<gss::LubyRestartsSchedule>(
+                    gss::LubyRestartsSchedule::default_multiplier);
+                pass_objective.order_values_by_cost = false;
+            }
+            configure_objective_limits(
+                pass_objective, first_call_limit, after_call_limit, max_trials, default_max_trials);
+            pass_objective.initial_upper_bound = upper_bound;
+            params.objective = std::move(pass_objective);
+            return gss::solve_homomorphism_problem(pattern_graph, target_graph, params);
+        };
+
+        auto result = run_pass(true, incumbent);
+        const std::optional<double> best = result.mapping.empty() ? incumbent : result.objective_value;
+        if (best && *best < dead_operation_cost)
+            return result;
+        if (result.mapping.empty() && result.complete)
+            return result;
+
+        auto rescued = run_pass(false, best);
+        if (! rescued.mapping.empty())
+            return rescued;
+        return result;
+    }
+
     auto solve_average_mapping(
         QkDag * dag,
         QkTarget * target_handle,
@@ -105,15 +164,7 @@ namespace
                 }
             }
 
-            gss::HomomorphismParams params;
-            params.timeout = std::make_shared<gss::Timeout>(std::chrono::seconds{0});
-            params.restarts_schedule = std::make_unique<gss::NoRestartsSchedule>();
-            params.n_threads = 1;
-            params.injectivity = gss::Injectivity::Injective;
-            params.induced = false;
-
             gss::HomomorphismObjective objective;
-            objective.order_values_by_cost = true;
             objective.vertex_cost = [&](unsigned pattern_vertex, unsigned physical) {
                 const uint32_t virtual_qubit = pattern_to_virtual.at(pattern_vertex);
                 return static_cast<double>(interactions.one_count[virtual_qubit])
@@ -151,24 +202,16 @@ namespace
                 return score;
             };
 
-            configure_objective_limits(
-                objective,
-                first_call_limit,
-                after_call_limit,
-                max_trials,
-                15 + std::max(pattern_edges, target_edges));
-
+            std::optional<double> incumbent;
             if (post_layout) {
                 std::vector<uint32_t> identity(interactions.num_qubits);
                 for (uint32_t q = 0; q < interactions.num_qubits; ++q)
                     identity[q] = q;
-                if (const auto incumbent = average_score_for_mapping(
-                        interactions, target, pattern_to_virtual, identity))
-                    objective.initial_upper_bound = *incumbent;
+                incumbent = average_score_for_mapping(interactions, target, pattern_to_virtual, identity);
             }
 
-            params.objective = std::move(objective);
-            const auto result = gss::solve_homomorphism_problem(pattern_graph, target_graph, params);
+            const auto result = solve_with_rescue(pattern_graph, target_graph, objective, incumbent,
+                first_call_limit, after_call_limit, max_trials, 15 + std::max(pattern_edges, target_edges));
             if (result.mapping.empty())
                 return false;
             for (const auto & [pattern_vertex, physical] : result.mapping) {
@@ -255,15 +298,7 @@ namespace
                 }
             }
 
-            gss::HomomorphismParams params;
-            params.timeout = std::make_shared<gss::Timeout>(std::chrono::seconds{0});
-            params.restarts_schedule = std::make_unique<gss::NoRestartsSchedule>();
-            params.n_threads = 1;
-            params.injectivity = gss::Injectivity::Injective;
-            params.induced = false;
-
             gss::HomomorphismObjective objective;
-            objective.order_values_by_cost = true;
             objective.vertex_allowed = [&](unsigned p, unsigned physical) {
                 const uint32_t virtual_q = pattern_to_virtual.at(p);
                 return exact_instruction_score(
@@ -310,22 +345,14 @@ namespace
                 return score;
             };
 
-            configure_objective_limits(
-                objective,
-                first_call_limit,
-                after_call_limit,
-                max_trials,
-                15 + std::max(pattern_edges, target_edges));
-
             std::vector<uint32_t> identity(interactions.num_qubits);
             for (uint32_t q = 0; q < interactions.num_qubits; ++q)
                 identity[q] = q;
-            if (const auto incumbent = exact_score_for_mapping(
-                    interactions, target, pattern_to_virtual, identity))
-                objective.initial_upper_bound = *incumbent;
+            const std::optional<double> incumbent = exact_score_for_mapping(
+                interactions, target, pattern_to_virtual, identity);
 
-            params.objective = std::move(objective);
-            const auto result = gss::solve_homomorphism_problem(pattern_graph, target_graph, params);
+            const auto result = solve_with_rescue(pattern_graph, target_graph, objective, incumbent,
+                first_call_limit, after_call_limit, max_trials, 15 + std::max(pattern_edges, target_edges));
             if (result.mapping.empty())
                 return false;
             for (const auto & [pattern_vertex, physical] : result.mapping) {
