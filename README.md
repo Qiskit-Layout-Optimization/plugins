@@ -2,7 +2,7 @@
 
 Every Python dependency is listed in `pyproject.toml`.
 
-The Qiskit plugin links against the Glasgow Subgraph Solver, so the solver must be compiled before installing the plugin.
+The Qiskit plugin provides two solvers, selected by stage-plugin name: `glasgow` (Glasgow Subgraph Solver) and `vf3` (vf3lib, VF3L variant). Glasgow must be compiled before installing the plugin. vf3lib is header-only, so it only needs to be cloned. The plugin needs the Qiskit-Layout-Optimization fork of vf3lib, which adds `include/ObjectiveMatchingEngine.hpp`.
 
 ## Build the Glasgow Subgraph Solver
 
@@ -68,6 +68,12 @@ export GLASGOW_LIBRARY=/path/to/glasgow-subgraph-solver/build/gss/libglasgow_sub
 
 `GLASGOW_LIBRARY` is useful when the static library is not in the default build location.
 
+vf3lib is expected as a sibling of this repository (`../vf3lib`). Otherwise set:
+
+```bash
+export VF3LIB_DIR=/path/to/vf3lib
+```
+
 ## Testing
 
 Call `transpile` on an example circuit and select the Glasgow plugins for the layout, routing, and optimization stages:
@@ -110,3 +116,7 @@ print("Operations:", result.count_ops())
 ```
 
 Using all three Glasgow stage plugins replaces Qiskit's VF2-based initial layout search and both VF2PostLayout uses while leaving the remaining preset pass-manager workflow unchanged.
+
+To use VF3 instead, pass `"vf3"` for `layout_method`, `routing_method` and `optimization_method`. Use the same solver name for all three stages: each solver's routing and optimization stages read their own layout stage's result.
+
+The code that reads the circuit and Target and scores mappings is shared by both solvers in `include/layout_problem.hh`, so they optimise the same cost.

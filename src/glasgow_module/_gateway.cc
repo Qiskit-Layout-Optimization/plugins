@@ -87,7 +87,7 @@ static PyObject *py_glasgow_mapping(PyObject *self, PyObject *args, PyObject *kw
             args,
             kwargs,
             "OO&|pLLL",
-            kwlist,
+            const_cast<char **>(kwlist),  // Python < 3.13 takes char **
             &dag_pyobj,
             qk_target_convert_from_python,
             &target,
@@ -154,7 +154,7 @@ static PyObject *py_glasgow_mapping_post(PyObject *self, PyObject *args, PyObjec
             args,
             kwargs,
             "OO&|pLLL",
-            kwlist,
+            const_cast<char **>(kwlist),  // Python < 3.13 takes char **
             &dag_pyobj,
             qk_target_convert_from_python,
             &target,

@@ -1,4 +1,5 @@
 import os
+import sysconfig
 from pathlib import Path
 
 import qiskit
@@ -59,24 +60,77 @@ if not (GLASGOW_ROOT / "gss" / "homomorphism.hh").is_file():
     )
 
 
-def _gmp_prefix():
+def _cmake_gmp_dirs():
+    """GMP locations Glasgow's CMake build already resolved, if any."""
+    cache = GLASGOW_BUILD_DIR / "CMakeCache.txt"
+    if not cache.is_file():
+        return None
+    values = {}
+    for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and ":" in key:
+            values[key.split(":", 1)[0]] = value
+    include = values.get("GMP_INCLUDE_DIR")
+    library = values.get("GMP_LIBRARY")
+    if not include or not library:
+        return None
+    include, lib_dir = Path(include), Path(library).parent
+    if (include / "gmp.h").is_file() and lib_dir.is_dir():
+        return include, lib_dir
+    return None
+
+
+def _gmp_dirs():
+    """Return (include_dirs, library_dirs) for GMP.
+
+    Order: GMP_PREFIX, Glasgow's CMakeCache.txt, the active conda env, then
+    common prefixes. Debian/Ubuntu put gmp.h and libgmp in multiarch
+    subdirectories (e.g. /usr/include/x86_64-linux-gnu), so check those too.
+    """
     override = os.environ.get("GMP_PREFIX")
     if override:
-        return Path(override).resolve()
-    for candidate in (
-        Path("/opt/homebrew/opt/gmp"),
-        Path("/usr/local/opt/gmp"),
-        Path("/usr"),
-    ):
-        if (candidate / "include" / "gmp.h").exists() and (candidate / "lib").exists():
-            return candidate
+        prefixes = [Path(override).resolve()]
+    else:
+        found = _cmake_gmp_dirs()
+        if found:
+            include, lib_dir = found
+            return [str(include)], [str(lib_dir)]
+        prefixes = [
+            Path(p) for p in (os.environ.get("CONDA_PREFIX"), "/opt/homebrew/opt/gmp",
+                              "/usr/local/opt/gmp", "/usr/local", "/usr") if p
+        ]
+
+    multiarch = sysconfig.get_config_var("MULTIARCH") or ""
+    for prefix in prefixes:
+        include_candidates = [prefix / "include"]
+        lib_candidates = [prefix / "lib", prefix / "lib64"]
+        if multiarch:
+            include_candidates.append(prefix / "include" / multiarch)
+            lib_candidates.insert(0, prefix / "lib" / multiarch)
+        include = next((d for d in include_candidates if (d / "gmp.h").is_file()), None)
+        lib_dir = next((d for d in lib_candidates if any(d.glob("libgmp.*"))), None)
+        if include and lib_dir:
+            # gmpxx.h may live in the generic include dir while gmp.h is in
+            # the multiarch one, so pass every include dir that exists.
+            includes = [str(d) for d in include_candidates if d.is_dir()]
+            return includes, [str(lib_dir)]
+
     raise RuntimeError(
-        "Could not find GMP. Set GMP_PREFIX to the GMP installation prefix "
-        "(for example /opt/homebrew/opt/gmp)."
+        "Could not find GMP (gmp.h and libgmp). Install it (apt install libgmp-dev, "
+        "conda install gmp, or brew install gmp) or set GMP_PREFIX to its "
+        "installation prefix."
     )
 
 
-GMP_PREFIX = _gmp_prefix()
+GMP_INCLUDE_DIRS, GMP_LIBRARY_DIRS = _gmp_dirs()
+
+# vf3lib is header-only. By default it is a sibling of this repository.
+VF3LIB_ROOT = Path(os.environ.get("VF3LIB_DIR", HERE.parent / "vf3lib")).resolve()
+if not (VF3LIB_ROOT / "include" / "ObjectiveMatchingEngine.hpp").is_file():
+    raise RuntimeError(
+        f"Could not find the patched vf3lib headers in {VF3LIB_ROOT}. Set VF3LIB_DIR to your "
+        "vf3lib checkout (it must contain include/ObjectiveMatchingEngine.hpp)."
+    )
 
 core_ext = Extension(
     name="glasgow_module._core",
@@ -86,10 +140,11 @@ core_ext = Extension(
     ],
     include_dirs=[
         qiskit.capi.get_include(),
+        str(HERE / "include"),
         str(GLASGOW_ROOT),
-        str(GMP_PREFIX / "include"),
+        *GMP_INCLUDE_DIRS,
     ],
-    library_dirs=[str(GMP_PREFIX / "lib")],
+    library_dirs=GMP_LIBRARY_DIRS,
     libraries=["gmpxx", "gmp"],
     extra_objects=[str(GLASGOW_LIBRARY)],
     extra_compile_args=["-std=c++20"],
@@ -97,4 +152,19 @@ core_ext = Extension(
     language="c++",
 )
 
-setup(ext_modules=[core_ext])
+vf3_ext = Extension(
+    name="vf3_module._core",
+    sources=[
+        "src/vf3_module/_gateway.cc",
+        "src/vf3_module/vf3.cc",
+    ],
+    include_dirs=[
+        qiskit.capi.get_include(),
+        str(HERE / "include"),
+        str(VF3LIB_ROOT / "include"),
+    ],
+    extra_compile_args=["-std=c++20"],
+    language="c++",
+)
+
+setup(ext_modules=[core_ext, vf3_ext])
