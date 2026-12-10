@@ -56,6 +56,34 @@ namespace
     // dead-free placements. So pass 2, the restarting search bounded by the best mapping so
     // far, runs only when pass 1 leaves nothing that avoids dead hardware and has not proved
     // that no mapping exists.
+    //
+    // ``time_limit`` (whole seconds, 0 for none) is one deadline shared by both passes. When it
+    // expires the best mapping found so far is still returned and ``timed_out`` is set, so the
+    // caller can fall back to VF2 if there is no mapping.
+    struct SearchClock
+    {
+        std::chrono::steady_clock::time_point deadline;
+        bool limited = false;
+        bool timed_out = false;
+
+        explicit SearchClock(int64_t time_limit_seconds) :
+            deadline(std::chrono::steady_clock::now() + std::chrono::seconds{std::max<int64_t>(time_limit_seconds, 0)}),
+            limited(time_limit_seconds > 0)
+        {
+        }
+
+        // Whole seconds left, rounded up; nullopt when the deadline has passed.
+        auto remaining() const -> std::optional<std::chrono::seconds>
+        {
+            if (! limited)
+                return std::chrono::seconds{0};
+            const auto left = deadline - std::chrono::steady_clock::now();
+            if (left <= std::chrono::steady_clock::duration::zero())
+                return std::nullopt;
+            return std::chrono::ceil<std::chrono::seconds>(left);
+        }
+    };
+
     auto solve_with_rescue(
         const InputGraph & pattern_graph,
         const InputGraph & target_graph,
@@ -64,11 +92,13 @@ namespace
         int64_t first_call_limit,
         int64_t after_call_limit,
         int64_t max_trials,
-        unsigned long long default_max_trials) -> gss::HomomorphismResult
+        unsigned long long default_max_trials,
+        SearchClock & clock) -> gss::HomomorphismResult
     {
         const auto run_pass = [&](bool cost_ordered, std::optional<double> upper_bound) {
             gss::HomomorphismParams params;
-            params.timeout = std::make_shared<gss::Timeout>(std::chrono::seconds{0});
+            // remaining() is checked by the caller before every pass.
+            params.timeout = std::make_shared<gss::Timeout>(*clock.remaining());
             params.n_threads = 1;
             params.injectivity = gss::Injectivity::Injective;
             params.induced = false;
@@ -86,15 +116,26 @@ namespace
                 pass_objective, first_call_limit, after_call_limit, max_trials, default_max_trials);
             pass_objective.initial_upper_bound = upper_bound;
             params.objective = std::move(pass_objective);
-            return gss::solve_homomorphism_problem(pattern_graph, target_graph, params);
+            auto pass_result = gss::solve_homomorphism_problem(pattern_graph, target_graph, params);
+            if (params.timeout->aborted())
+                clock.timed_out = true;
+            return pass_result;
         };
 
+        if (! clock.remaining()) {
+            clock.timed_out = true;
+            return gss::HomomorphismResult{};
+        }
         auto result = run_pass(true, incumbent);
         const std::optional<double> best = result.mapping.empty() ? incumbent : result.objective_value;
         if (best && *best < dead_operation_cost)
             return result;
         if (result.mapping.empty() && result.complete)
             return result;
+        if (! clock.remaining()) {
+            clock.timed_out = true;
+            return result;
+        }
 
         auto rescued = run_pass(false, best);
         if (! rescued.mapping.empty())
@@ -110,7 +151,8 @@ namespace
         bool strict_direction,
         int64_t first_call_limit,
         int64_t after_call_limit,
-        int64_t max_trials) -> bool
+        int64_t max_trials,
+        SearchClock & clock) -> bool
     {
         AverageInteractionData interactions;
         AverageTargetData target;
@@ -211,7 +253,7 @@ namespace
             }
 
             const auto result = solve_with_rescue(pattern_graph, target_graph, objective, incumbent,
-                first_call_limit, after_call_limit, max_trials, 15 + std::max(pattern_edges, target_edges));
+                first_call_limit, after_call_limit, max_trials, 15 + std::max(pattern_edges, target_edges), clock);
             if (result.mapping.empty())
                 return false;
             for (const auto & [pattern_vertex, physical] : result.mapping) {
@@ -237,7 +279,8 @@ namespace
         subgraph_vec mapping,
         int64_t first_call_limit,
         int64_t after_call_limit,
-        int64_t max_trials) -> bool
+        int64_t max_trials,
+        SearchClock & clock) -> bool
     {
         ExactInteractionData interactions;
         ExactTargetData target;
@@ -352,7 +395,7 @@ namespace
                 interactions, target, pattern_to_virtual, identity);
 
             const auto result = solve_with_rescue(pattern_graph, target_graph, objective, incumbent,
-                first_call_limit, after_call_limit, max_trials, 15 + std::max(pattern_edges, target_edges));
+                first_call_limit, after_call_limit, max_trials, 15 + std::max(pattern_edges, target_edges), clock);
             if (result.mapping.empty())
                 return false;
             for (const auto & [pattern_vertex, physical] : result.mapping) {
@@ -373,6 +416,59 @@ namespace
     }
 }
 
+bool glasgow_score(
+    QkDag * dag,
+    QkTarget * target_handle,
+    const int64_t * virtual_to_physical_in,
+    bool strict_direction,
+    bool exact,
+    double * score_out)
+{
+    // Score a complete layout with the same objective the search minimises, so a layout found
+    // by another pass (VF2's, after a timeout) can be compared with Glasgow's best one.
+    try {
+        const uint32_t n = qk_dag_num_qubits(dag);
+        std::vector<uint32_t> virtual_to_physical(n);
+        for (uint32_t q = 0; q < n; ++q)
+            virtual_to_physical[q] = virtual_to_physical_in[q] < 0
+                ? std::numeric_limits<uint32_t>::max() : static_cast<uint32_t>(virtual_to_physical_in[q]);
+
+        std::optional<double> score;
+        if (exact) {
+            ExactInteractionData interactions;
+            ExactTargetData target;
+            if (! build_exact_interactions(dag, interactions)
+                || ! build_exact_target_data(target_handle, interactions, target))
+                return false;
+            std::vector<uint32_t> pattern_to_virtual;
+            for (uint32_t q = 0; q < interactions.num_qubits; ++q)
+                if (interactions.coupled[q] || ! interactions.one_uses[q].empty())
+                    pattern_to_virtual.push_back(q);
+            score = exact_score_for_mapping(interactions, target, pattern_to_virtual, virtual_to_physical);
+        }
+        else {
+            AverageInteractionData interactions;
+            AverageTargetData target;
+            if (! build_average_interactions(dag, interactions)
+                || ! build_average_target_data(target_handle, target, strict_direction))
+                return false;
+            std::vector<uint32_t> pattern_to_virtual;
+            for (uint32_t q = 0; q < interactions.num_qubits; ++q)
+                if (interactions.coupled[q])
+                    pattern_to_virtual.push_back(q);
+            score = average_score_for_mapping(interactions, target, pattern_to_virtual, virtual_to_physical);
+        }
+        if (! score)
+            return false;
+        *score_out = *score;
+        return true;
+    }
+    catch (const std::exception & error) {
+        PyErr_SetString(PyExc_RuntimeError, error.what());
+        return false;
+    }
+}
+
 int glasgow_qiskit_import(void)
 {
     return qk_import();
@@ -385,12 +481,17 @@ bool glasgow_mapping(
     bool strict_direction,
     int64_t first_call_limit,
     int64_t after_call_limit,
-    int64_t max_trials)
+    int64_t max_trials,
+    int64_t time_limit,
+    bool * timed_out)
 {
     try {
-        return solve_average_mapping(
+        SearchClock clock(time_limit);
+        const bool found = solve_average_mapping(
             dag, target, mapping, false, strict_direction,
-            first_call_limit, after_call_limit, max_trials);
+            first_call_limit, after_call_limit, max_trials, clock);
+        *timed_out = clock.timed_out;
+        return found;
     }
     catch (const std::exception & error) {
         PyErr_SetString(PyExc_RuntimeError, error.what());
@@ -405,15 +506,20 @@ bool glasgow_mapping_post(
     bool strict_direction,
     int64_t first_call_limit,
     int64_t after_call_limit,
-    int64_t max_trials)
+    int64_t max_trials,
+    int64_t time_limit,
+    bool * timed_out)
 {
     try {
-        if (strict_direction)
-            return solve_exact_post_mapping(
-                dag, target, mapping, first_call_limit, after_call_limit, max_trials);
-        return solve_average_mapping(
-            dag, target, mapping, true, false,
-            first_call_limit, after_call_limit, max_trials);
+        SearchClock clock(time_limit);
+        const bool found = strict_direction
+            ? solve_exact_post_mapping(
+                dag, target, mapping, first_call_limit, after_call_limit, max_trials, clock)
+            : solve_average_mapping(
+                dag, target, mapping, true, false,
+                first_call_limit, after_call_limit, max_trials, clock);
+        *timed_out = clock.timed_out;
+        return found;
     }
     catch (const std::exception & error) {
         PyErr_SetString(PyExc_RuntimeError, error.what());

@@ -7,10 +7,11 @@
 
 from copy import copy
 from enum import Enum
+import math
 import os
 
 from qiskit import user_config
-from qiskit.passmanager import ConditionalController
+from qiskit.passmanager import ConditionalController, PropertySet
 from qiskit.transpiler import AnalysisPass, PassManager
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.target import Target
@@ -23,6 +24,8 @@ from qiskit.transpiler.passes import (
     SabreSwap,
     SetLayout,
     TrivialLayout,
+    VF2Layout,
+    VF2PostLayout,
 )
 from qiskit.transpiler.preset_passmanagers import common
 from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
@@ -35,6 +38,31 @@ from . import _core
 
 
 CONFIG = user_config.get_config()
+
+# Wall-clock budget, in whole seconds, for each Glasgow layout search. The search is exact, so
+# on near-full-chip circuits it can spend minutes proving that no perfect layout exists. When
+# the budget runs out, the VF2 pass Glasgow replaces runs as Qiskit would have run it, and the
+# better of the two layouts (by Glasgow's objective) is kept, so a timeout is never worse than
+# VF2. Set GLASGOW_LAYOUT_TIME_LIMIT to change it; 0 removes the limit.
+#
+# 20 s: in the 5-seed benchmark only 6 of 675 Glasgow wins over VF2 needed more than 20 s of
+# extra compile time, while every search that ran past 90 s found nothing better than VF2.
+DEFAULT_TIME_LIMIT = 20
+
+
+def _default_time_limit():
+    value = os.getenv("GLASGOW_LAYOUT_TIME_LIMIT")
+    return DEFAULT_TIME_LIMIT if value is None or value == "" else value
+
+
+def _normalize_time_limit(time_limit):
+    """Whole seconds for the native search, rounded up; 0 means no limit."""
+    if time_limit is None:
+        return 0
+    seconds = float(time_limit)
+    if seconds <= 0:
+        return 0
+    return max(1, math.ceil(seconds))
 
 # These routing-stage names all use SABRE routing.  The Glasgow names are
 # external plugin names, so Qiskit's stock layout-stage check would otherwise
@@ -100,6 +128,38 @@ def _apply_glasgow_post_layout_condition(property_set):
     return property_set["post_layout"] is not None
 
 
+def _run_fallback(fallback_pass, dag, property_set, key):
+    """Run a VF2 pass in a scratch property set and return the layout it stored under ``key``."""
+    scratch = PropertySet()
+    scratch["vf2_avg_error_map"] = property_set["vf2_avg_error_map"]
+    fallback_pass.property_set = scratch
+    fallback_pass.run(dag)
+    return scratch[key]
+
+
+def _layout_score(dag, target, layout, *, strict_direction, exact):
+    """Glasgow's objective for ``layout`` on ``dag``; ``None`` if it cannot be scored."""
+    if layout is None:
+        return None
+    bits = layout.get_virtual_bits()
+    mapping = [int(bits[qubit]) if qubit in bits else -1 for qubit in dag.qubits]
+    return _core.glasgow_score(
+        dag=dag, target=target, mapping=mapping, strict_direction=strict_direction, exact=exact
+    )
+
+
+def _choose_after_timeout(glasgow_layout, vf2_layout, score):
+    """Keep VF2's layout unless Glasgow's scores strictly better. Returns (layout, source)."""
+    if vf2_layout is None:
+        return glasgow_layout, "glasgow" if glasgow_layout is not None else None
+    if glasgow_layout is None:
+        return vf2_layout, "vf2"
+    glasgow_score, vf2_score = score(glasgow_layout), score(vf2_layout)
+    if glasgow_score is not None and (vf2_score is None or glasgow_score < vf2_score):
+        return glasgow_layout, "glasgow"
+    return vf2_layout, "vf2"
+
+
 def _build_dummy_target(coupling_map):
     return Target.from_configuration(
         basis_gates=["u", "cx"],
@@ -130,7 +190,7 @@ class GlasgowLayout(AnalysisPass):
         self.strict_direction = strict_direction
         self.seed = seed
         self.call_limit = call_limit
-        self.time_limit = time_limit
+        self.time_limit = _default_time_limit() if time_limit is None else time_limit
         self.max_trials = max_trials
 
     def run(self, dag):
@@ -150,14 +210,40 @@ class GlasgowLayout(AnalysisPass):
             )
 
         first_call_limit, after_call_limit = _normalize_call_limit(self.call_limit)
-        layout = _core.glasgow_mapping(
+        layout, timed_out = _core.glasgow_mapping(
             dag=dag,
             target=target,
             strict_direction=self.strict_direction,
             first_call_limit=first_call_limit,
             after_call_limit=after_call_limit,
             max_trials=_normalize_max_trials(self.max_trials),
+            time_limit=_normalize_time_limit(self.time_limit),
         )
+        self.property_set["GlasgowLayout_timed_out"] = timed_out
+        self.property_set["GlasgowLayout_fallback"] = None
+        if timed_out:
+            # Out of time: run VF2Layout exactly as the stock pipeline would and keep the better.
+            vf2_layout = _run_fallback(
+                VF2Layout(
+                    coupling_map=self.coupling_map,
+                    strict_direction=self.strict_direction,
+                    seed=self.seed,
+                    call_limit=self.call_limit,
+                    max_trials=self.max_trials,
+                    target=self.target,
+                ),
+                dag,
+                self.property_set,
+                "layout",
+            )
+            layout, source = _choose_after_timeout(
+                layout,
+                vf2_layout,
+                lambda candidate: _layout_score(
+                    dag, target, candidate, strict_direction=self.strict_direction, exact=False
+                ),
+            )
+            self.property_set["GlasgowLayout_fallback"] = "vf2" if source == "vf2" else None
 
         found = layout is not None
         self.property_set["GlasgowLayout_found"] = found
@@ -180,6 +266,7 @@ class GlasgowPostLayout(AnalysisPass):
         call_limit=None,
         max_trials=0,
         strict_direction=False,
+        time_limit=None,
     ):
         super().__init__()
         self.target = target
@@ -189,6 +276,7 @@ class GlasgowPostLayout(AnalysisPass):
         self.call_limit = call_limit
         self.max_trials = max_trials
         self.strict_direction = strict_direction
+        self.time_limit = _default_time_limit() if time_limit is None else time_limit
 
     def run(self, dag):
         if self.target is None:
@@ -200,14 +288,41 @@ class GlasgowPostLayout(AnalysisPass):
         self.property_set["post_layout"] = None
 
         first_call_limit, after_call_limit = _normalize_call_limit(self.call_limit)
-        layout = _core.glasgow_mapping_post(
+        layout, timed_out = _core.glasgow_mapping_post(
             dag=dag,
             target=self.target,
             strict_direction=self.strict_direction,
             first_call_limit=first_call_limit,
             after_call_limit=after_call_limit,
             max_trials=_normalize_max_trials(self.max_trials),
+            time_limit=_normalize_time_limit(self.time_limit),
         )
+        self.property_set["GlasgowPostLayout_timed_out"] = timed_out
+        self.property_set["GlasgowPostLayout_fallback"] = None
+        if timed_out:
+            # Out of time: run VF2PostLayout exactly as the stock pipeline would and keep the
+            # better of the two re-layouts (``None`` from both keeps the routed layout).
+            vf2_layout = _run_fallback(
+                VF2PostLayout(
+                    self.target,
+                    seed=self.seed,
+                    call_limit=self.call_limit,
+                    strict_direction=self.strict_direction,
+                    max_trials=self.max_trials,
+                ),
+                dag,
+                self.property_set,
+                "post_layout",
+            )
+            layout, source = _choose_after_timeout(
+                layout,
+                vf2_layout,
+                lambda candidate: _layout_score(
+                    dag, self.target, candidate,
+                    strict_direction=self.strict_direction, exact=self.strict_direction,
+                ),
+            )
+            self.property_set["GlasgowPostLayout_fallback"] = "vf2" if source == "vf2" else None
 
         found = layout is not None
         self.property_set["GlasgowPostLayout_found"] = found
