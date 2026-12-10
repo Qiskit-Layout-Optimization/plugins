@@ -2,7 +2,7 @@
 
 Every Python dependency is listed in `pyproject.toml`.
 
-The Qiskit plugin provides two solvers, selected by stage-plugin name: `glasgow` (Glasgow Subgraph Solver) and `vf3` (vf3lib, VF3L variant). Glasgow must be compiled before installing the plugin. vf3lib is header-only, so it only needs to be cloned. The plugin needs the Qiskit-Layout-Optimization fork of vf3lib, which adds `include/ObjectiveMatchingEngine.hpp`.
+The Qiskit plugin provides three solvers, selected by stage-plugin name: `glasgow` (Glasgow Subgraph Solver), `vf3` (vf3lib, VF3L variant) and `vf3_standard` (vf3lib, standard VF3). Glasgow must be compiled before installing the plugin. vf3lib is header-only, so it only needs to be cloned; both VF3 plugins use the same checkout. The plugin needs the Qiskit-Layout-Optimization fork of vf3lib, which adds `include/ObjectiveMatchingEngine.hpp`.
 
 ## Build the Glasgow Subgraph Solver
 
@@ -117,6 +117,8 @@ print("Operations:", result.count_ops())
 
 Using all three Glasgow stage plugins replaces Qiskit's VF2-based initial layout search and both VF2PostLayout uses while leaving the remaining preset pass-manager workflow unchanged.
 
-To use VF3 instead, pass `"vf3"` for `layout_method`, `routing_method` and `optimization_method`. Use the same solver name for all three stages: each solver's routing and optimization stages read their own layout stage's result.
+To use VF3L instead, pass `"vf3"` for `layout_method`, `routing_method` and `optimization_method`; for standard VF3, pass `"vf3_standard"`. Use the same solver name for all three stages: each solver's routing and optimization stages read their own layout stage's result.
 
-The code that reads the circuit and Target and scores mappings is shared by both solvers in `include/layout_problem.hh`, so they optimise the same cost.
+The code that reads the circuit and Target and scores mappings is shared by all solvers in `include/layout_problem.hh`, so they optimise the same cost.
+
+The two VF3 plugins also share their search code, in `include/vf3_search.hh`, and differ only in the vf3lib state that drives it. `vf3` uses `VF3LightSubState`. `vf3_standard` uses `VF3SubState`, which adds VF3's look-ahead: it does more work per search state, but drops states that cannot be completed. Without call limits both find the same layout. With call limits, standard VF3 wastes fewer calls on dead branches.

@@ -152,19 +152,34 @@ core_ext = Extension(
     language="c++",
 )
 
+# Both VF3 plugins compile the search in include/vf3_search.hh; they differ only in the vf3lib
+# state class (VF3-Light for vf3_module, standard VF3 for vf3_standard_module).
+VF3_INCLUDE_DIRS = [
+    qiskit.capi.get_include(),
+    str(HERE / "include"),
+    str(VF3LIB_ROOT / "include"),
+]
+
 vf3_ext = Extension(
     name="vf3_module._core",
     sources=[
         "src/vf3_module/_gateway.cc",
         "src/vf3_module/vf3.cc",
     ],
-    include_dirs=[
-        qiskit.capi.get_include(),
-        str(HERE / "include"),
-        str(VF3LIB_ROOT / "include"),
-    ],
+    include_dirs=VF3_INCLUDE_DIRS,
     extra_compile_args=["-std=c++20"],
     language="c++",
 )
 
-setup(ext_modules=[core_ext, vf3_ext])
+vf3_standard_ext = Extension(
+    name="vf3_standard_module._core",
+    sources=[
+        "src/vf3_standard_module/_gateway.cc",
+        "src/vf3_standard_module/vf3_standard.cc",
+    ],
+    include_dirs=VF3_INCLUDE_DIRS,
+    extra_compile_args=["-std=c++20"],
+    language="c++",
+)
+
+setup(ext_modules=[core_ext, vf3_ext, vf3_standard_ext])
